@@ -1,11 +1,12 @@
 """A single simulation and its mutable execution state."""
+from dataclasses import replace
 from decimal import localcontext
 from platform import python_version
 
 from . import protocol
 from .model import (
     AccountState, D, DECIMAL_CONTEXT, Fill, OrderResponse, PROTOCOL, RunResult,
-    Scenario, StrategyDecision, TransferIntent, TransferResponse, VERSION,
+    OrderIntent, Scenario, StrategyDecision, TransferIntent, TransferResponse, VERSION,
     ZERO, freeze, plain,
 )
 from .package import StrategyPackage
@@ -106,7 +107,7 @@ class Run:
         self._contribution = contribution
         day = self.scenario.bars[index].date
         if self._contribution:
-            self._budgets["invest"] += self._contribution
+            self._budgets[self.scenario.contribution_budget] += self._contribution
             self._result.cashflows.append({"date": day, "amount": self._contribution, "currency": self.scenario.currency})
         account = AccountState(cash, positions, self._budgets)
         context = protocol.decision_context(
@@ -127,6 +128,8 @@ class Run:
         orders = []
         for sequence, intent in enumerate(decision.intents):
             intent_id = f"{day}:{sequence:04d}"
+            if isinstance(intent, OrderIntent) and intent.budget is None:
+                intent = replace(intent, budget=self.scenario.contribution_budget)
             order, error = protocol.prepare_request(
                 intent_id, intent, prices, remaining, holdings, self.scenario.fees, policy
             )

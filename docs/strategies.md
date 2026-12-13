@@ -58,7 +58,10 @@ state 为上次 StrategyDecision 返回的递归只读状态。
 
 订单 amount 使用 Decimal，建议 D("100")；买入预算包含全部费用，卖出单位为股。
 每条动作必须有非空 reason 和稳定 rule_id；intent_id 由 Run 按日期和顺序分配。
-可用预算标签只有 invest、reserve；TransferIntent 只能在标签间转移现金。
+从 context.account.budgets 读取场景定义的标签，默认提供 invest 和 reserve。
+context.contribution_budget 表示入金标签，订单省略 budget 时在决策后解析为此标签并记入流水。
+TransferIntent 只能在现有标签间转移现金。策略可在 strategy.json 中声明 `"secondary_budgets": ["reserve"]`。
+例如 reserve_drawdown 需要单独的 reserve 标签，若它缺失或与入金标签相同，预检返回 unsupported。
 卖出不为同批买单提供新预算，实际费用/成交以反馈为准，不猜测执行价。
 
 参数类型支持 string、decimal，未知参数或超出声明范围拒绝。版本变化与代码变化

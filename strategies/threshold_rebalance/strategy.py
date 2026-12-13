@@ -24,7 +24,7 @@ class Strategy:
         # Proceeds of sells arrive after this batch; only existing cash is allocated.
         deficits = {s: value for s, value in differences.items() if value > 0}
         total = sum(deficits.values(), D(0))
-        cash = min(context.account.budgets["invest"], total)
+        cash = min(context.account.budgets[context.contribution_budget], total)
         if cash > 0:
             remaining = cash
             for index, (symbol, value) in enumerate(deficits.items()):
