@@ -24,7 +24,10 @@ StrategyPackage × Scenario × ExecutionEngine → Run → RunResult.
 入口实现 `decide(context) -> StrategyDecision`，每次运行新建实例。
 案例是独立 JSON，包含同步的固定市场价格、正向外部现金流、初始账户、
 费用、执行假设、能力要求，以及可选的验证预期 `evaluation.expected_metrics`。
-verifier 可用此字段断言手算指标。场景指纹只由模拟输入决定，修改验证预期后仍可复用原轨迹。
+verifier 可用此字段断言手算指标。场景指纹只由规范化后的模拟字段决定，修改验证预期后仍可复用原轨迹。
+构造 Scenario 或用 dataclasses.replace 派生新场景时自动计算指纹，调用者不能覆盖。
+现金流按日期排列，策略可见的行情、仓位和预算按键排序，确保 JSON 键顺序不影响决策。
+指纹算法与 0.1.1 的原始 JSON 哈希不同，跨版本比较或验证旧轨迹时应重新运行场景。
 所有财务输入使用十进制字符串；结果也以十进制字符串编码。
 
 ## 时间与成交

@@ -102,8 +102,8 @@ class Bar:
     def __post_init__(self):
         if date.fromisoformat(self.date).isoformat() != self.date:
             raise ValueError("dates must use YYYY-MM-DD")
-        object.__setattr__(self, "open", freeze(self.open))
-        object.__setattr__(self, "close", freeze(self.close))
+        object.__setattr__(self, "open", freeze(dict(sorted(self.open.items()))))
+        object.__setattr__(self, "close", freeze(dict(sorted(self.close.items()))))
 
 
 class FutureDataError(LookupError):
@@ -134,8 +134,8 @@ class AccountState:
     budgets: Mapping[str, Decimal]
 
     def __post_init__(self):
-        object.__setattr__(self, "positions", freeze(self.positions))
-        object.__setattr__(self, "budgets", freeze(self.budgets))
+        object.__setattr__(self, "positions", freeze(dict(sorted(self.positions.items()))))
+        object.__setattr__(self, "budgets", freeze(dict(sorted(self.budgets.items()))))
 
 
 @dataclass(frozen=True)
@@ -157,8 +157,18 @@ class Scenario:
     cashflows: tuple[CashFlow, ...]
     execution: Mapping[str, Any]
     fees: FeeModel
-    fingerprint: str = field(compare=False)
+    fingerprint: str = field(init=False, compare=False)
     expected_metrics: Mapping[str, str] = field(compare=False, repr=False)
+
+    def __post_init__(self):
+        # Snapshot mutable inputs even when using dataclasses.replace.
+        object.__setattr__(self, "requires", frozenset(self.requires))
+        object.__setattr__(self, "bars", tuple(self.bars))
+        object.__setattr__(self, "cashflows", tuple(sorted(self.cashflows, key=lambda x: x.date)))
+        object.__setattr__(self, "execution", freeze(self.execution))
+        object.__setattr__(self, "expected_metrics", freeze(self.expected_metrics))
+        inputs = {f.name: getattr(self, f.name) for f in fields(self) if f.compare}
+        object.__setattr__(self, "fingerprint", digest(inputs))
 
     @classmethod
     def load(cls, path) -> Scenario:
@@ -232,10 +242,9 @@ class Scenario:
             initial_account=AccountState(cash, positions, {"invest": cash, "reserve": ZERO}),
             bars=tuple(bars),
             cashflows=tuple(cashflows),
-            execution=freeze(execution),
+            execution=execution,
             fees=fees,
-            fingerprint=digest({key: value for key, value in data.items() if key != "evaluation"}),
-            expected_metrics=freeze(expected_metrics),
+            expected_metrics=expected_metrics,
         )
 
 
