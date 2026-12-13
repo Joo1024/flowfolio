@@ -90,7 +90,7 @@ def test_engine_cannot_enable_undefined_slippage(root, flat_data):
     assert "slippage: unsupported by protocol" in result.diagnostics[0]["message"]
 
 
-@pytest.mark.parametrize("corrupt", ["nan", "numeric", "zero_price", "missing_symbol", "duplicate_date", "bad_date", "unknown_key", "negative_fee", "too_precise", "same_month"])
+@pytest.mark.parametrize("corrupt", ["nan", "numeric", "zero_price", "missing_symbol", "duplicate_date", "bad_date", "unknown_key", "negative_fee", "too_precise", "same_day"])
 def test_invalid_case_rejected(flat_data, corrupt):
     if corrupt == "nan": flat_data["initial_cash"] = "NaN"
     elif corrupt == "numeric": flat_data["initial_cash"] = 0
@@ -101,7 +101,7 @@ def test_invalid_case_rejected(flat_data, corrupt):
     elif corrupt == "unknown_key": flat_data["silently_ignore_fee"] = True
     elif corrupt == "negative_fee": flat_data["fees"]["fixed"] = "-1"
     elif corrupt == "too_precise": flat_data["bars"][0]["open"]["EQUITY"] = "1.00001"
-    elif corrupt == "same_month": flat_data["cashflows"].append(flat_data["cashflows"][0].copy())
+    elif corrupt == "same_day": flat_data["cashflows"].append(flat_data["cashflows"][0].copy())
     with pytest.raises(ValueError): Scenario.from_dict(flat_data)
 
 

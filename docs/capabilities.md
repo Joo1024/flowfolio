@@ -9,7 +9,8 @@ Reference 0.1.1 和 Backtrader adapter 0.1.1 的共同能力如下。
 |single_currency|支持|支持|单一案例货币，无兑换|
 |long_only|支持|支持|持仓/现金非负，不融资|
 |fractional_shares|支持|支持|1e-8 股粒度|
-|monthly_contributions|支持|支持|显式日期，每月最多一笔非负投入|
+|monthly_contributions|支持|支持|基础入金能力，每月最多一笔时仅需此项入金能力|
+|intra_month_contributions|支持|支持|同一自然月在不同执行日入金时额外需要此项|
 |initial_positions|支持|支持|首行价格估值，非负初始仓位|
 |fixed_fee|支持|支持|每笔非零成交固定收费|
 |proportional_fee|支持|支持|实际成交名义金额×比例|
