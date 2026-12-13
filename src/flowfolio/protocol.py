@@ -11,6 +11,7 @@ cash, positions, order execution and native valuations.
 from dataclasses import dataclass
 from decimal import Decimal, ROUND_FLOOR
 
+from .contract import CashPolicy, Rejection
 from .model import (
     AccountState, ActionRequest, D, Fill, LOT, MarketView, OrderIntent, PROTOCOL,
     Scenario, StrategyContext, TOLERANCE, TransferIntent, ZERO,
@@ -35,7 +36,7 @@ def compatibility(package, scenario: Scenario, engine):
     ex = scenario.execution
     for key, supported in (("timing", {"previous_close_next_open"}),
                            ("price_adjustment", {"total_return_adjusted"}),
-                           ("insufficient_cash", {"clip", "reject"})):
+                           ("insufficient_cash", frozenset(CashPolicy))):
         if ex[key] not in supported:
             reasons.append(f"execution:{key}={ex[key]}: unsupported")
     required |= {ex["timing"], ex["price_adjustment"], "insufficient_" + ex["insufficient_cash"]}
@@ -85,45 +86,47 @@ class PreparedOrder:
     partial: bool
 
 
-def prepare_request(intent_id, intent: ActionRequest, prices, budgets, holdings, fees, policy):
+def prepare_request(
+    intent_id, intent: ActionRequest, prices, budgets, holdings, fees, policy,
+) -> tuple[PreparedOrder | None, Rejection | None]:
     """Check an action against the current batch reservations."""
     if not isinstance(intent, (OrderIntent, TransferIntent)):
         raise TypeError("decision contains a non-protocol intent")
     amount = D(intent.amount)
     if not intent.reason or not intent.rule_id:
-        return None, "missing_provenance"
+        return None, Rejection.MISSING_PROVENANCE
     if amount <= 0:
-        return None, "nonpositive_amount"
+        return None, Rejection.NONPOSITIVE_AMOUNT
     if isinstance(intent, TransferIntent):
         if intent.source == intent.target or intent.source not in budgets or intent.target not in budgets:
-            return None, "invalid_budget_transfer"
+            return None, Rejection.INVALID_BUDGET_TRANSFER
         if amount > budgets[intent.source]:
-            return None, "insufficient_budget"
+            return None, Rejection.INSUFFICIENT_BUDGET
         return None, None
     if intent.symbol not in prices:
-        return None, "unknown_symbol"
+        return None, Rejection.UNKNOWN_SYMBOL
     if intent.budget not in budgets:
-        return None, "unknown_budget"
+        return None, Rejection.UNKNOWN_BUDGET
     price = prices[intent.symbol]
     available = budgets[intent.budget]
     if intent.side == "buy":
-        if amount > available and policy == "reject":
-            return None, "insufficient_budget"
+        if amount > available and policy == CashPolicy.REJECT:
+            return None, Rejection.INSUFFICIENT_BUDGET
         allocation = min(amount, available)
         quantity = affordable_quantity(allocation, price, fees)
         if quantity <= 0:
-            return None, "budget_below_minimum_fill"
+            return None, Rejection.BUDGET_BELOW_MINIMUM_FILL
         return PreparedOrder(intent_id, intent, quantity, price, fees.calculate(quantity, price), allocation, amount > available), None
     if intent.side != "sell":
-        return None, "invalid_side"
+        return None, Rejection.INVALID_SIDE
     if amount > holdings.get(intent.symbol, ZERO):
-        return None, "oversell"
+        return None, Rejection.OVERSELL
     quantity = (amount / LOT).to_integral_value(rounding=ROUND_FLOOR) * LOT
     if quantity <= 0:
-        return None, "quantity_below_lot"
+        return None, Rejection.QUANTITY_BELOW_LOT
     fee = fees.calculate(quantity, price)
     if quantity * price < fee:
-        return None, "fee_exceeds_proceeds"
+        return None, Rejection.FEE_EXCEEDS_PROCEEDS
     return PreparedOrder(intent_id, intent, quantity, price, fee, ZERO, False), None
 
 

@@ -1,7 +1,11 @@
 """Independent ledger reconstruction and cross-engine diagnostics."""
 from decimal import InvalidOperation, ROUND_FLOOR, Context as DecimalContext, localcontext
+from .contract import CashPolicy, Rejection
 from .evaluation import EvaluationSpec, evaluate
-from .model import D, ZERO, LOT, TOLERANCE, RETURN_TOLERANCE, plain
+from .model import (
+    ActionResponse, D, LOT, OrderResponse, RETURN_TOLERANCE, TOLERANCE, TransferResponse,
+    ZERO, plain,
+)
 
 
 def verify(result, scenario):
@@ -12,44 +16,44 @@ def verify(result, scenario):
             return [{"layer": "schema", "path": "result", "message": f"{type(error).__name__}: {error}"}]
 
 
-def _intent_error(intent, available, sellable, prices, fees, policy):
+def _intent_error(intent, available, sellable, prices, fees, policy) -> Rejection | None:
     """Validate against the pre-execution reservations, independently of prepare.
 
     This is not a fill generator: the ledger below must still prove actual
     quantities, fee quotations, maximal affordability and account conservation.
     """
     amount = D(intent["amount"])
-    error = "missing_provenance" if not intent["reason"] or not intent["rule_id"] else None
+    error = Rejection.MISSING_PROVENANCE if not intent["reason"] or not intent["rule_id"] else None
     if amount <= 0:
-        error = error or "nonpositive_amount"
+        error = error or Rejection.NONPOSITIVE_AMOUNT
     if intent["kind"] == "transfer":
         source, target = intent["source"], intent["target"]
         if source not in available or target not in available or source == target:
-            return error or "invalid_budget_transfer"
-        return error or ("insufficient_budget" if amount > available[source] else None)
+            return error or Rejection.INVALID_BUDGET_TRANSFER
+        return error or (Rejection.INSUFFICIENT_BUDGET if amount > available[source] else None)
     symbol, budget, side = intent["symbol"], intent["budget"], intent["side"]
     if symbol not in prices:
-        error = error or "unknown_symbol"
+        error = error or Rejection.UNKNOWN_SYMBOL
     if budget not in available:
-        error = error or "unknown_budget"
+        error = error or Rejection.UNKNOWN_BUDGET
     if error:
         return error
     price = prices[symbol]
     if side == "buy":
-        if policy == "reject" and amount > available[budget]:
-            return "insufficient_budget"
+        if policy == CashPolicy.REJECT and amount > available[budget]:
+            return Rejection.INSUFFICIENT_BUDGET
         if min(amount, available[budget]) < LOT * price + fees.calculate(LOT, price):
-            return "budget_below_minimum_fill"
+            return Rejection.BUDGET_BELOW_MINIMUM_FILL
     elif side == "sell":
         if amount > sellable[symbol]:
-            return "oversell"
+            return Rejection.OVERSELL
         quantity = (amount / LOT).to_integral_value(rounding=ROUND_FLOOR) * LOT
         if quantity == 0:
-            return "quantity_below_lot"
+            return Rejection.QUANTITY_BELOW_LOT
         if quantity * price < fees.calculate(quantity, price):
-            return "fee_exceeds_proceeds"
+            return Rejection.FEE_EXCEEDS_PROCEEDS
     else:
-        return "invalid_side"
+        return Rejection.INVALID_SIDE
     return None
 
 
@@ -60,26 +64,12 @@ def _validate_execution_engine(manifest):
         raise ValueError("manifest.execution_engine requires a name and version")
 
 
-def _verify(result, scenario):
-    r = plain(result)
-    findings = []
-    _validate_execution_engine(r["manifest"])
-    if r["manifest"]["scenario"]["sha256"] != scenario.fingerprint:
-        findings.append({"layer": "inputs", "path": "manifest.scenario.sha256", "message": "scenario hash mismatch"})
+def _check_number(findings, path, actual, expected, tolerance=TOLERANCE, layer="accounting"):
+    if abs(D(actual) - D(expected)) > tolerance:
+        findings.append({"layer": layer, "path": path, "actual": str(actual), "expected": str(expected)})
 
-    def check(path, actual, expected, tolerance=TOLERANCE, layer="accounting"):
-        if abs(D(actual) - D(expected)) > tolerance:
-            findings.append({"layer": layer, "path": path, "actual": str(actual), "expected": str(expected)})
 
-    if r["manifest"]["status"] != "completed":
-        return [{"layer": "compatibility", "path": "manifest.status", "actual": r["manifest"]["status"], "expected": "completed"}]
-    for key, expected in (("execution", plain(scenario.execution)),
-                          ("currency", scenario.currency), ("fees", plain(scenario.fees))):
-        if r["manifest"][key] != expected:
-            findings.append({"layer": "inputs", "path": "manifest." + key, "message": "manifest disagrees with the scenario"})
-    cash = scenario.initial_account.cash
-    holdings = {s: scenario.initial_account.positions.get(s, ZERO) for s in scenario.bars[0].close}
-    budgets = dict(scenario.initial_account.budgets)
+def _check_timing(r, scenario, findings):
     fill_map = {f["intent_id"]: f for f in r["fills"]}
     transfer_map = {f["intent_id"]: f for f in r["transfers"]}
     intents_by_date = {bar.date: [] for bar in scenario.bars[1:]}
@@ -111,9 +101,120 @@ def _verify(result, scenario):
     for actual, expected in zip(r["cashflows"], expected_flows):
         if actual["date"] != expected["date"] or actual["currency"] != expected["currency"]:
             findings.append({"layer": "timing", "path": "cashflows", "message": "cashflow date/currency mismatch"})
-        check("cashflows.amount", actual["amount"], expected["amount"], ZERO)
+        _check_number(findings, "cashflows.amount", actual["amount"], expected["amount"], ZERO)
     if len(r["valuations"]) != len(scenario.bars):
         findings.append({"layer": "timing", "path": "valuations", "message": "valuation count mismatch"})
+    return intents_by_date, fill_map, transfer_map, expected_flows
+
+
+def _bind_feedback(intent, fill_map, transfer_map, findings) -> ActionResponse | None:
+    """Only replay feedback bound to the original action and its exact amount."""
+    key = intent["intent_id"]
+    if intent["kind"] not in {"order", "transfer"}:
+        findings.append({"layer": "execution", "path": key + ".kind", "message": "unknown intent kind"})
+        return None
+    f = (fill_map if intent["kind"] == "order" else transfer_map).get(key)
+    if f is None:
+        findings.append({"layer": "execution", "path": key, "message": "missing feedback of the required kind"})
+        return None
+    before_binding = len(findings)
+    binding_fields = ("date", "reason", "rule_id") + (
+        ("symbol", "side", "budget") if intent["kind"] == "order" else ("kind", "source", "target"))
+    for field in binding_fields:
+        if f[field] != intent[field]:
+            findings.append({"layer": "execution", "path": f"{key}.{field}", "actual": f[field], "expected": intent[field]})
+    amount_field = "requested" if intent["kind"] == "order" else "amount"
+    _check_number(findings, f"{key}.{amount_field}", f[amount_field], intent["amount"], ZERO, "execution")
+    return f if len(findings) == before_binding else None
+
+
+def _replay_transfer(intent, f: TransferResponse, error, budgets, available, findings):
+    key = intent["intent_id"]
+    expected_status = "rejected" if error else "transferred"
+    if f["status"] != expected_status or f["rejection"] != error:
+        findings.append({"layer": "execution", "path": key + ".status",
+                         "actual": f["status"], "expected": expected_status,
+                         "message": f"expected rejection: {error}"})
+        return
+    if f["status"] == "transferred":
+        amount = D(intent["amount"])
+        for balances in (budgets, available):
+            balances[intent["source"]] -= amount
+            balances[intent["target"]] += amount
+
+
+def _check_rejection(intent, f: OrderResponse, error, findings):
+    key = intent["intent_id"]
+    for field in ("quantity", "fee", "notional", "cash_delta"):
+        _check_number(findings, key + "." + field, f[field], ZERO, ZERO, "execution")
+    _check_number(findings, key + ".residual", f["residual"], intent["amount"], ZERO, "execution")
+    if f["price"] is not None:
+        findings.append({"layer": "execution", "path": key + ".price", "message": "rejected order must not have a fill price"})
+    if error is None:
+        findings.append({"layer": "execution", "path": key, "message": "rejected an executable intent"})
+    elif f["rejection"] != error:
+        findings.append({"layer": "execution", "path": key + ".rejection", "actual": f["rejection"], "expected": error})
+
+
+def _check_fill(intent, f: OrderResponse, bar, scenario, available, sellable, findings):
+    """Check observed execution and reserve only cash or shares held before this batch."""
+    key = intent["intent_id"]
+    quantity, fee, notional = D(f["quantity"]), D(f["fee"]), D(f["notional"])
+    symbol, budget, side = intent["symbol"], intent["budget"], intent["side"]
+    price = bar.open[symbol]
+    _check_number(findings, key + ".price", f["price"], price, ZERO, "execution")
+    _check_number(findings, key + ".notional", notional, quantity * price, ZERO, "execution")
+    _check_number(findings, key + ".fee", fee, scenario.fees.calculate(quantity, price), ZERO, "execution")
+    if quantity <= 0 or quantity % LOT != 0:
+        findings.append({"layer": "execution", "path": key, "message": "invalid fill lot"})
+    if side == "buy":
+        limit = min(D(intent["amount"]), available[budget])
+        if quantity * price + fee > limit:
+            findings.append({"layer": "execution", "path": key, "message": "fill exceeds unreserved budget"})
+        if (quantity + LOT) * price + scenario.fees.calculate(quantity + LOT, price) <= limit:
+            findings.append({"layer": "execution", "path": key, "message": "buy did not execute maximum affordable lot"})
+        expected_status = "partial" if D(intent["amount"]) > available[budget] else "filled"
+        available[budget] -= quantity * price + fee
+        residual = D(intent["amount"]) - quantity * price - fee
+    else:
+        expected_quantity = (D(intent["amount"]) / LOT).to_integral_value(rounding=ROUND_FLOOR) * LOT
+        _check_number(findings, key + ".quantity", quantity, expected_quantity, ZERO, "execution")
+        if quantity > sellable[symbol] + TOLERANCE:
+            findings.append({"layer": "execution", "path": key, "message": "fill exceeds unreserved holdings"})
+        sellable[symbol] -= quantity
+        expected_status = "filled"
+        residual = D(intent["amount"]) - quantity
+    if f["status"] != expected_status:
+        findings.append({"layer": "execution", "path": key + ".status", "actual": f["status"], "expected": expected_status})
+    _check_number(findings, key + ".residual", f["residual"], residual)
+    signed = quantity if side == "buy" else -quantity
+    delta = -signed * price - fee
+    _check_number(findings, key + ".cash_delta", f["cash_delta"], delta)
+    if side == "buy" and -delta > D(intent["amount"]):
+        findings.append({"layer": "execution", "path": key, "message": "buy exceeded intent budget"})
+    return signed, delta
+
+
+def _check_account(index, bar, value, flow, cash, holdings, budgets, findings):
+    equity = cash + sum((holdings[s] * bar.close[s] for s in holdings), ZERO)
+    for field, expected in (("cash", cash), ("equity", equity), ("external_flow", flow)):
+        _check_number(findings, f"valuations[{index}].{field}", value[field], expected)
+    for section, expected in (("positions", holdings), ("budgets", budgets)):
+        if set(value[section]) != set(expected):
+            findings.append({"layer": "accounting", "path": section, "message": "account keys mismatch"})
+        for key, amount in expected.items():
+            _check_number(findings, f"valuations[{index}].{section}.{key}", value[section].get(key, "0"), amount)
+            if amount < 0:
+                findings.append({"layer": "accounting", "path": section + "." + key, "message": "negative balance"})
+    budget_sum = sum((D(x) for x in value["budgets"].values()), ZERO)
+    _check_number(findings, f"valuations[{index}].budget_sum", budget_sum, value["cash"])
+
+
+def _replay(r, scenario, findings):
+    intents_by_date, fill_map, transfer_map, expected_flows = _check_timing(r, scenario, findings)
+    cash = scenario.initial_account.cash
+    holdings = {s: scenario.initial_account.positions.get(s, ZERO) for s in scenario.bars[0].close}
+    budgets = dict(scenario.initial_account.budgets)
     for index, (bar, value) in enumerate(zip(scenario.bars, r["valuations"])):
         if value["date"] != bar.date:
             findings.append({"layer": "timing", "path": f"valuations[{index}].date", "actual": value["date"], "expected": bar.date})
@@ -122,108 +223,51 @@ def _verify(result, scenario):
         budgets["invest"] += flow
         available, sellable = dict(budgets), dict(holdings)
         for intent in intents_by_date.get(bar.date, ()):
-            key = intent["intent_id"]
-            if intent["kind"] not in {"order", "transfer"}:
-                findings.append({"layer": "execution", "path": key + ".kind", "message": "unknown intent kind"})
-                continue
-            f = (fill_map if intent["kind"] == "order" else transfer_map).get(key)
+            f = _bind_feedback(intent, fill_map, transfer_map, findings)
             if f is None:
-                findings.append({"layer": "execution", "path": key, "message": "missing feedback of the required kind"})
-                continue
-            before_binding = len(findings)
-            binding_fields = ("date", "reason", "rule_id") + (
-                ("symbol", "side", "budget") if intent["kind"] == "order" else ("kind", "source", "target"))
-            for field in binding_fields:
-                if f[field] != intent[field]:
-                    findings.append({"layer": "execution", "path": f"{key}.{field}", "actual": f[field], "expected": intent[field]})
-            amount_field = "requested" if intent["kind"] == "order" else "amount"
-            check(f"{key}.{amount_field}", f[amount_field], intent["amount"], ZERO, "execution")
-            if len(findings) != before_binding:
-                # Never interpret mismatched feedback as a different trade.
                 continue
             error = _intent_error(intent, available, sellable, bar.open, scenario.fees,
                                   scenario.execution["insufficient_cash"])
             if intent["kind"] == "transfer":
-                expected_status = "rejected" if error else "transferred"
-                if f["status"] != expected_status or f["rejection"] != error:
-                    findings.append({"layer": "execution", "path": key + ".status",
-                                     "actual": f["status"], "expected": expected_status,
-                                     "message": f"expected rejection: {error}"})
-                    continue
-                if f["status"] == "transferred":
-                    amount = D(intent["amount"])
-                    budgets[intent["source"]] -= amount
-                    budgets[intent["target"]] += amount
-                    available[intent["source"]] -= amount
-                    available[intent["target"]] += amount
+                _replay_transfer(intent, f, error, budgets, available, findings)
                 continue
-            quantity, fee, notional = D(f["quantity"]), D(f["fee"]), D(f["notional"])
             if f["status"] == "rejected":
-                for field in ("quantity", "fee", "notional", "cash_delta"):
-                    check(key + "." + field, f[field], ZERO, ZERO, "execution")
-                check(key + ".residual", f["residual"], intent["amount"], ZERO, "execution")
-                if f["price"] is not None:
-                    findings.append({"layer": "execution", "path": key + ".price", "message": "rejected order must not have a fill price"})
-                if error is None:
-                    findings.append({"layer": "execution", "path": key, "message": "rejected an executable intent"})
-                elif f["rejection"] != error:
-                    findings.append({"layer": "execution", "path": key + ".rejection", "actual": f["rejection"], "expected": error})
+                _check_rejection(intent, f, error, findings)
                 continue
             if error or f["status"] not in {"filled", "partial"} or f["rejection"] is not None:
-                findings.append({"layer": "execution", "path": key + ".status",
+                findings.append({"layer": "execution", "path": intent["intent_id"] + ".status",
                                  "message": f"invalid execution status or executed an invalid intent: {error}"})
                 continue
-            symbol, budget, side = intent["symbol"], intent["budget"], intent["side"]
-            price = bar.open[symbol]
-            check(key + ".price", f["price"], price, ZERO, "execution")
-            check(key + ".notional", notional, quantity * price, ZERO, "execution")
-            check(key + ".fee", fee, scenario.fees.calculate(quantity, price), ZERO, "execution")
-            if quantity <= 0 or quantity % LOT != 0:
-                findings.append({"layer": "execution", "path": key, "message": "invalid fill lot"})
-            if side == "buy":
-                limit = min(D(intent["amount"]), available[budget])
-                if quantity * price + fee > limit:
-                    findings.append({"layer": "execution", "path": key, "message": "fill exceeds unreserved budget"})
-                if (quantity + LOT) * price + scenario.fees.calculate(quantity + LOT, price) <= limit:
-                    findings.append({"layer": "execution", "path": key, "message": "buy did not execute maximum affordable lot"})
-                expected_status = "partial" if D(intent["amount"]) > available[budget] else "filled"
-                available[budget] -= quantity * price + fee
-                residual = D(intent["amount"]) - quantity * price - fee
-            else:
-                expected_quantity = (D(intent["amount"]) / LOT).to_integral_value(rounding=ROUND_FLOOR) * LOT
-                check(key + ".quantity", quantity, expected_quantity, ZERO, "execution")
-                if quantity > sellable[symbol] + TOLERANCE:
-                    findings.append({"layer": "execution", "path": key, "message": "fill exceeds unreserved holdings"})
-                sellable[symbol] -= quantity
-                expected_status = "filled"
-                residual = D(intent["amount"]) - quantity
-            if f["status"] != expected_status:
-                findings.append({"layer": "execution", "path": key + ".status", "actual": f["status"], "expected": expected_status})
-            check(key + ".residual", f["residual"], residual)
-            signed = quantity if side == "buy" else -quantity
-            delta = -signed * price - fee
-            check(key + ".cash_delta", f["cash_delta"], delta)
-            if side == "buy" and -delta > D(intent["amount"]):
-                findings.append({"layer": "execution", "path": key, "message": "buy exceeded intent budget"})
-            holdings[symbol] += signed
+            signed, delta = _check_fill(intent, f, bar, scenario, available, sellable, findings)
+            holdings[intent["symbol"]] += signed
             cash += delta
-            budgets[budget] += delta
-        equity = cash + sum((holdings[s] * bar.close[s] for s in holdings), ZERO)
-        for field, expected in (("cash", cash), ("equity", equity), ("external_flow", flow)):
-            check(f"valuations[{index}].{field}", value[field], expected)
-        for section, expected in (("positions", holdings), ("budgets", budgets)):
-            if set(value[section]) != set(expected):
-                findings.append({"layer": "accounting", "path": section, "message": "account keys mismatch"})
-            for key, amount in expected.items():
-                check(f"valuations[{index}].{section}.{key}", value[section].get(key, "0"), amount)
-                if amount < 0:
-                    findings.append({"layer": "accounting", "path": section + "." + key, "message": "negative balance"})
-        check(f"valuations[{index}].budget_sum", sum((D(x) for x in value["budgets"].values()), ZERO), value["cash"])
+            budgets[intent["budget"]] += delta
+        _check_account(index, bar, value, flow, cash, holdings, budgets, findings)
+
+
+def _check_metrics(result, scenario, findings):
+    evaluation = evaluate(result, EvaluationSpec(tuple(scenario.expected_metrics)))
+    for key, value in scenario.expected_metrics.items():
+        tolerance = RETURN_TOLERANCE if key in {"time_weighted_return", "max_drawdown"} else TOLERANCE
+        _check_number(findings, "evaluation." + key, evaluation.metrics[key], value, tolerance, "evaluation")
+
+
+def _verify(result, scenario):
+    r = plain(result)
+    findings = []
+    _validate_execution_engine(r["manifest"])
+    if r["manifest"]["scenario"]["sha256"] != scenario.fingerprint:
+        findings.append({"layer": "inputs", "path": "manifest.scenario.sha256", "message": "scenario hash mismatch"})
+
+    if r["manifest"]["status"] != "completed":
+        return [{"layer": "compatibility", "path": "manifest.status", "actual": r["manifest"]["status"], "expected": "completed"}]
+    for key, expected in (("execution", plain(scenario.execution)),
+                          ("currency", scenario.currency), ("fees", plain(scenario.fees))):
+        if r["manifest"][key] != expected:
+            findings.append({"layer": "inputs", "path": "manifest." + key, "message": "manifest disagrees with the scenario"})
+    _replay(r, scenario, findings)
     if not findings and scenario.expected_metrics:
-        evaluation = evaluate(result, EvaluationSpec(tuple(scenario.expected_metrics)))
-        for key, value in scenario.expected_metrics.items():
-            check("evaluation." + key, evaluation.metrics[key], value,
-                  RETURN_TOLERANCE if key in {"time_weighted_return", "max_drawdown"} else TOLERANCE, "evaluation")
+        _check_metrics(result, scenario, findings)
     return findings
 
 
