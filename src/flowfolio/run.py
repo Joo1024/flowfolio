@@ -1,4 +1,5 @@
 """A single simulation and its mutable execution state."""
+from dataclasses import asdict
 from decimal import localcontext
 from platform import python_version
 
@@ -133,7 +134,7 @@ class Run:
             intent_ids.append(intent_id)
             is_transfer = isinstance(intent, TransferIntent)
             row = {"date": day, "intent_id": intent_id,
-                   "kind": "transfer" if is_transfer else "order", **plain(intent)}
+                   "kind": "transfer" if is_transfer else "order", **asdict(intent), "amount": D(intent.amount)}
             self._result.intents.append(row)
             if is_transfer:
                 if error is None:
