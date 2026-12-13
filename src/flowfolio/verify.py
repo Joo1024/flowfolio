@@ -1,6 +1,7 @@
 """Independent ledger reconstruction and cross-engine diagnostics."""
 from decimal import InvalidOperation, ROUND_FLOOR, Context as DecimalContext, localcontext
 from .evaluation import EvaluationSpec, evaluate
+from .fees import quote_fee
 from .model import D, ZERO, LOT, TOLERANCE, RETURN_TOLERANCE, plain
 
 
@@ -38,7 +39,7 @@ def _intent_error(intent, available, sellable, prices, fees, policy):
     if side == "buy":
         if policy == "reject" and amount > available[budget]:
             return "insufficient_budget"
-        if min(amount, available[budget]) < LOT * price + fees.calculate(LOT, price):
+        if min(amount, available[budget]) < LOT * price + quote_fee(fees, symbol, side, LOT, price):
             return "budget_below_minimum_fill"
     elif side == "sell":
         if amount > sellable[symbol]:
@@ -46,7 +47,7 @@ def _intent_error(intent, available, sellable, prices, fees, policy):
         quantity = (amount / LOT).to_integral_value(rounding=ROUND_FLOOR) * LOT
         if quantity == 0:
             return "quantity_below_lot"
-        if quantity * price < fees.calculate(quantity, price):
+        if quantity * price < quote_fee(fees, symbol, side, quantity, price):
             return "fee_exceeds_proceeds"
     else:
         return "invalid_side"
@@ -177,14 +178,14 @@ def _verify(result, scenario):
             price = bar.open[symbol]
             check(key + ".price", f["price"], price, ZERO, "execution")
             check(key + ".notional", notional, quantity * price, ZERO, "execution")
-            check(key + ".fee", fee, scenario.fees.calculate(quantity, price), ZERO, "execution")
+            check(key + ".fee", fee, quote_fee(scenario.fees, symbol, side, quantity, price), ZERO, "execution")
             if quantity <= 0 or quantity % LOT != 0:
                 findings.append({"layer": "execution", "path": key, "message": "invalid fill lot"})
             if side == "buy":
                 limit = min(D(intent["amount"]), available[budget])
                 if quantity * price + fee > limit:
                     findings.append({"layer": "execution", "path": key, "message": "fill exceeds unreserved budget"})
-                if (quantity + LOT) * price + scenario.fees.calculate(quantity + LOT, price) <= limit:
+                if (quantity + LOT) * price + quote_fee(scenario.fees, symbol, side, quantity + LOT, price) <= limit:
                     findings.append({"layer": "execution", "path": key, "message": "buy did not execute maximum affordable lot"})
                 expected_status = "partial" if D(intent["amount"]) > available[budget] else "filled"
                 available[budget] -= quantity * price + fee

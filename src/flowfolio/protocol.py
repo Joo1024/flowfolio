@@ -11,6 +11,7 @@ cash, positions, order execution and native valuations.
 from dataclasses import dataclass
 from decimal import Decimal, ROUND_FLOOR
 
+from .fees import FeeModel, quote_fee
 from .model import (
     AccountState, ActionRequest, D, Fill, LOT, MarketView, OrderIntent, PROTOCOL,
     Scenario, StrategyContext, TOLERANCE, TransferIntent, ZERO,
@@ -21,7 +22,7 @@ CAPABILITIES = frozenset({
     "single_account", "single_currency", "long_only", "fractional_shares",
     "monthly_contributions", "fixed_fee", "proportional_fee", "budget_transfers",
     "cash_budget_orders", "previous_close_next_open", "total_return_adjusted",
-    "insufficient_reject", "insufficient_clip", "initial_positions", "deterministic",
+    "insufficient_reject", "insufficient_clip", "initial_positions", "deterministic", "fee_policy",
 })
 RESERVED = frozenset({"multi_currency", "withdrawals", "short_sales", "volume_partial", "slippage", "live_trading"})
 
@@ -43,10 +44,15 @@ def compatibility(package, scenario: Scenario, engine):
         required.add("monthly_contributions")
     if any(flow.amount < 0 for flow in scenario.cashflows):
         required.add("withdrawals")
-    if scenario.fees.fixed:
-        required.add("fixed_fee")
-    if scenario.fees.rate:
-        required.add("proportional_fee")
+    if isinstance(scenario.fees, FeeModel):
+        if scenario.fees.fixed:
+            required.add("fixed_fee")
+        if scenario.fees.rate:
+            required.add("proportional_fee")
+    if type(scenario.fees) is not FeeModel:
+        required.add("fee_policy")
+    if getattr(scenario.fees, "monotone_buy_cost", None) is not True:
+        reasons.append("fee policy must declare monotone_buy_cost")
     if scenario.initial_account.positions:
         required.add("initial_positions")
     if D(ex["slippage"]) != 0:
@@ -61,13 +67,15 @@ def compatibility(package, scenario: Scenario, engine):
     return reasons
 
 
-def affordable_quantity(budget, price, fees):
+def affordable_quantity(budget, price, fees, *, symbol=""):
     """Maximum 1e-8 lot satisfying the exact rounded fee, by monotone search."""
+    if getattr(fees, "monotone_buy_cost", None) is not True:
+        raise ValueError("fee policy must declare monotone_buy_cost")
     low, high = 0, int((budget / price / LOT).to_integral_value(rounding=ROUND_FLOOR))
     while low < high:
         mid = (low + high + 1) // 2
         quantity = mid * LOT
-        if quantity * price + fees.calculate(quantity, price) <= budget:
+        if quantity * price + quote_fee(fees, symbol, "buy", quantity, price) <= budget:
             low = mid
         else:
             high = mid - 1
@@ -110,10 +118,11 @@ def prepare_request(intent_id, intent: ActionRequest, prices, budgets, holdings,
         if amount > available and policy == "reject":
             return None, "insufficient_budget"
         allocation = min(amount, available)
-        quantity = affordable_quantity(allocation, price, fees)
+        quantity = affordable_quantity(allocation, price, fees, symbol=intent.symbol)
         if quantity <= 0:
             return None, "budget_below_minimum_fill"
-        return PreparedOrder(intent_id, intent, quantity, price, fees.calculate(quantity, price), allocation, amount > available), None
+        fee = quote_fee(fees, intent.symbol, intent.side, quantity, price)
+        return PreparedOrder(intent_id, intent, quantity, price, fee, allocation, amount > available), None
     if intent.side != "sell":
         return None, "invalid_side"
     if amount > holdings.get(intent.symbol, ZERO):
@@ -121,7 +130,7 @@ def prepare_request(intent_id, intent: ActionRequest, prices, budgets, holdings,
     quantity = (amount / LOT).to_integral_value(rounding=ROUND_FLOOR) * LOT
     if quantity <= 0:
         return None, "quantity_below_lot"
-    fee = fees.calculate(quantity, price)
+    fee = quote_fee(fees, intent.symbol, intent.side, quantity, price)
     if quantity * price < fee:
         return None, "fee_exceeds_proceeds"
     return PreparedOrder(intent_id, intent, quantity, price, fee, ZERO, False), None
