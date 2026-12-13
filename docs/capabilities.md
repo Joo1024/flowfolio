@@ -13,7 +13,7 @@ Reference 0.1.1 和 Backtrader adapter 0.1.1 的共同能力如下。
 |initial_positions|支持|支持|首行价格估值，非负初始仓位|
 |fixed_fee|支持|支持|每笔非零成交固定收费|
 |proportional_fee|支持|支持|实际成交名义金额×比例|
-|budget_transfers|支持|支持|invest/reserve 标签间转移|
+|budget_transfers|支持|支持|场景定义的现金标签间转移，默认 invest/reserve|
 |cash_budget_orders|支持|支持|买入含费用预算，卖出股数|
 |previous_close_next_open|支持|支持|明确一观察期滞后|
 |total_return_adjusted|支持|支持|外部提供已一致调整的 open/close|

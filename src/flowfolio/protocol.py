@@ -32,6 +32,9 @@ def compatibility(package, scenario: Scenario, engine):
         reasons.append("protocol: only 1.0 is supported")
     required = set(package.metadata["requires"]) | scenario.requires
     required |= {"single_account", "single_currency", "long_only", "fractional_shares", "cash_budget_orders"}
+    for label in package.metadata.get("secondary_budgets", ()):
+        if label not in scenario.initial_account.budgets or label == scenario.contribution_budget:
+            reasons.append(f"strategy requires a separate budget: {label}")
     ex = scenario.execution
     for key, supported in (("timing", {"previous_close_next_open"}),
                            ("price_adjustment", {"total_return_adjusted"}),
@@ -149,7 +152,7 @@ def decision_context(scenario, index, account: AccountState, feedback, state, co
         (quantity * market.prices[symbol] for symbol, quantity in account.positions.items()), ZERO
     )
     return StrategyContext(scenario.bars[index].date, market, account, feedback, state,
-                           contribution, equity)
+                           contribution, equity, scenario.contribution_budget)
 
 
 def validate_account(cash, positions, budget_total, equity=None):

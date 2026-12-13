@@ -153,6 +153,7 @@ class Scenario:
     currency: str
     requires: frozenset[str]
     initial_account: AccountState
+    contribution_budget: str = field(default="invest", kw_only=True)
     bars: tuple[Bar, ...]
     cashflows: tuple[CashFlow, ...]
     execution: Mapping[str, Any]
@@ -173,7 +174,7 @@ class Scenario:
     def _from_dict(cls, data) -> Scenario:
         required = {"protocol", "name", "currency", "initial_cash", "initial_positions",
                     "fees", "execution", "bars", "cashflows"}
-        keys(data, required | {"requires", "evaluation"}, required)
+        keys(data, required | {"requires", "evaluation", "initial_budgets", "contribution_budget"}, required)
         if not isinstance(data["currency"], str) or not data["currency"]:
             raise ValueError("currency must be a single nonempty code")
         if not isinstance(data["name"], str) or not data["name"]:
@@ -203,6 +204,19 @@ class Scenario:
             if symbol not in bars[0].close:
                 raise ValueError(f"unknown initial symbol {symbol}")
             positions[symbol] = number(qty)
+        budgets = {"invest": cash, "reserve": ZERO}
+        if "initial_budgets" in data:
+            raw = data["initial_budgets"]
+            if not isinstance(raw, Mapping) or not raw:
+                raise ValueError("initial_budgets must be a nonempty object")
+            if any(not isinstance(k, str) or not k.strip() for k in raw):
+                raise ValueError("budget labels must be nonempty strings")
+            budgets = {key: number(raw[key]) for key in sorted(raw)}
+            if sum(budgets.values(), ZERO) != cash:
+                raise ValueError("initial_budgets must sum to initial_cash")
+        target = data.get("contribution_budget", "invest")
+        if not isinstance(target, str) or target not in budgets:
+            raise ValueError("contribution_budget must name an initial budget")
         initial_value = cash + sum((q * bars[0].close[s] for s, q in positions.items()), ZERO)
         if initial_value > D("1000000000"):
             raise ValueError("initial account value exceeds 1e9")
@@ -229,7 +243,8 @@ class Scenario:
             name=data["name"],
             currency=data["currency"],
             requires=requires,
-            initial_account=AccountState(cash, positions, {"invest": cash, "reserve": ZERO}),
+            initial_account=AccountState(cash, positions, budgets),
+            contribution_budget=target,
             bars=tuple(bars),
             cashflows=tuple(cashflows),
             execution=freeze(execution),
@@ -246,7 +261,7 @@ class OrderIntent:
     amount: Decimal
     reason: str
     rule_id: str
-    budget: str = "invest"
+    budget: str | None = None
 
 
 @dataclass(frozen=True)
@@ -327,6 +342,7 @@ class StrategyContext:
     state: Mapping
     contribution: Decimal
     equity: Decimal
+    contribution_budget: str = "invest"
 
 
 class Strategy(Protocol):

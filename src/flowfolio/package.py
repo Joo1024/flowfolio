@@ -39,11 +39,15 @@ class StrategyPackage:
             if required not in artifacts:
                 raise ValueError(f"missing package artifact {required}")
         data = json.loads(artifacts["strategy.json"].decode("utf-8"))
-        keys(data, {"protocol", "name", "version", "entrypoint", "requires", "parameters", "description"},
+        keys(data, {"protocol", "name", "version", "entrypoint", "requires", "parameters", "description",
+                    "secondary_budgets"},
              {"protocol", "name", "version", "entrypoint", "requires", "parameters", "description"})
         if data["entrypoint"] != "strategy.py:Strategy":
             raise ValueError("protocol 1.0 entrypoint must be strategy.py:Strategy")
         requirements(data["requires"])
+        secondary = data.get("secondary_budgets", [])
+        if not isinstance(secondary, list) or any(not isinstance(x, str) or not x.strip() for x in secondary):
+            raise ValueError("secondary_budgets must be a list of nonempty budget names")
         for key in ("name", "version", "description"):
             if not isinstance(data[key], str) or not data[key]:
                 raise ValueError(f"package {key} is required")

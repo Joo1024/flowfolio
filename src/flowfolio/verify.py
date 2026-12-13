@@ -119,7 +119,7 @@ def _verify(result, scenario):
             findings.append({"layer": "timing", "path": f"valuations[{index}].date", "actual": value["date"], "expected": bar.date})
         flow = sum((D(x["amount"]) for x in expected_flows if x["date"] == bar.date), ZERO)
         cash += flow
-        budgets["invest"] += flow
+        budgets[scenario.contribution_budget] += flow
         available, sellable = dict(budgets), dict(holdings)
         for intent in intents_by_date.get(bar.date, ()):
             key = intent["intent_id"]
