@@ -36,7 +36,12 @@ CLI 可用 `--engine my-engine` 加载该插件。预检先确认协议支持场
 |run.native_reject(id, reason)|报告原生订单拒绝，已准备订单意外被拒时结果为 invalid|
 |run.close(cash, positions, equity)|完成当期订单反馈后，提交原生账户和收盘估值|
 
-`Run` 持有本次执行的进度、预算、策略记忆、待处理订单、反馈和流水。
+引擎只需调用表中的 `Run` 接口。`Run` 管理执行进度、策略记忆和上一期反馈，内部由三个组件协作。
+
+- `BudgetLedger` 维护跨期余额和当期可用预算。转移同时更新两者，订单预留只扣减当期可用预算。
+- `OrderBatch` 每期新建，准备订单、核对待处理编号，在收盘时按意图顺序交付反馈。
+- `TrajectoryRecorder` 记录资金流、决策、动作、反馈和估值，保留各期账户快照。
+
 `protocol` 校验回调顺序、行情可见性、预算转移、订单资格、费用和反馈。
 执行引擎退出后，`Run` 检查最终估值，调用独立 verifier 并返回 `RunResult`。
 

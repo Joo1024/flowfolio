@@ -3,10 +3,10 @@ from decimal import localcontext
 from platform import python_version
 
 from . import protocol
+from ._execution import BudgetLedger, OrderBatch, TrajectoryRecorder
 from .model import (
-    AccountState, D, DECIMAL_CONTEXT, Fill, OrderResponse, PROTOCOL, RunResult,
-    Scenario, StrategyDecision, TransferIntent, TransferResponse, VERSION,
-    ZERO, freeze, plain,
+    AccountState, DECIMAL_CONTEXT, Fill, PROTOCOL, RunResult, Scenario,
+    StrategyDecision, VERSION, ZERO, freeze, plain,
 )
 from .package import StrategyPackage
 from .engines import ExecutionEngine
@@ -24,11 +24,10 @@ class Run:
         self._phase = "new"
         self._index = 0
         self._contribution = ZERO
-        self._budgets = dict(scenario.initial_account.budgets)
+        self._ledger = BudgetLedger(scenario.initial_account.budgets)
         self._state = freeze({})
         self._feedback = ()
-        self._pending = {}
-        self._current_feedback = []
+        self._batch = None
 
     @property
     def scenario(self) -> Scenario:
@@ -77,6 +76,7 @@ class Run:
                 for reason in reasons
             )
         else:
+            self._recorder = TrajectoryRecorder(self._result)
             self._strategy = package.instantiate(self.parameters)
             execution_engine.execute(self)
             protocol.require_complete(self._phase, self._index, len(scenario.bars))
@@ -99,16 +99,15 @@ class Run:
 
     def open(self, index, cash, positions):
         contribution = self.flow(index)
-        protocol.validate_account(cash, positions, sum(self._budgets.values(), ZERO) + contribution)
+        protocol.validate_account(cash, positions, self._ledger.total + contribution)
         self._phase = "open"
         self._index = index
-        self._current_feedback = []
         self._contribution = contribution
         day = self.scenario.bars[index].date
         if self._contribution:
-            self._budgets["invest"] += self._contribution
-            self._result.cashflows.append({"date": day, "amount": self._contribution, "currency": self.scenario.currency})
-        account = AccountState(cash, positions, self._budgets)
+            self._ledger.credit("invest", contribution)
+            self._recorder.contribution(day, contribution, self.scenario.currency)
+        account = AccountState(cash, positions, self._ledger.balances)
         context = protocol.decision_context(
             self.scenario, index, account, self._feedback, self._state, contribution
         )
@@ -116,93 +115,34 @@ class Run:
         if not isinstance(decision, StrategyDecision):
             raise TypeError("strategy must return StrategyDecision")
         self._state = freeze(decision.state)
-        intent_ids = []
-        self._result.decisions.append({
-            "date": day, "state": plain(self._state), "intent_ids": intent_ids,
-        })
-        remaining = dict(self._budgets)
-        holdings = dict(positions)
-        prices = self.scenario.bars[index].open
-        policy = self.scenario.execution["insufficient_cash"]
-        orders = []
-        for sequence, intent in enumerate(decision.intents):
-            intent_id = f"{day}:{sequence:04d}"
-            order, error = protocol.prepare_request(
-                intent_id, intent, prices, remaining, holdings, self.scenario.fees, policy
-            )
-            intent_ids.append(intent_id)
-            is_transfer = isinstance(intent, TransferIntent)
-            row = {"date": day, "intent_id": intent_id,
-                   "kind": "transfer" if is_transfer else "order", **plain(intent)}
-            self._result.intents.append(row)
-            if is_transfer:
-                if error is None:
-                    amount = D(intent.amount)
-                    for ledger in (remaining, self._budgets):
-                        ledger[intent.source] -= amount
-                        ledger[intent.target] += amount
-                feedback: TransferResponse = {
-                    **row, "status": "rejected" if error else "transferred", "rejection": error,
-                }
-                self._result.transfers.append(feedback)
-                self._current_feedback.append(freeze(feedback))
-                continue
-            if error:
-                self._reject(intent_id, intent, error)
-                continue
-            if intent.side == "buy":
-                remaining[intent.budget] -= order.quantity * order.price + order.fee
-            else:
-                holdings[intent.symbol] -= order.quantity
-            self._pending[intent_id] = order
-            orders.append(order)
-        return orders
+        self._recorder.decision(day, self._state)
+        self._batch = OrderBatch(day, self._ledger, self._recorder)
+        return self._batch.prepare(
+            decision.intents, positions, self.scenario.bars[index].open,
+            self.scenario.fees, self.scenario.execution["insufficient_cash"],
+        )
 
-    def _reject(self, intent_id, intent, error):
-        row: OrderResponse = {"date": self.scenario.bars[self._index].date, "intent_id": intent_id,
-               "symbol": intent.symbol, "side": intent.side, "budget": intent.budget,
-               "requested": D(intent.amount), "quantity": ZERO, "price": None, "notional": ZERO,
-               "fee": ZERO, "cash_delta": ZERO, "residual": D(intent.amount),
-               "status": "rejected", "rejection": error, "reason": intent.reason, "rule_id": intent.rule_id}
-        self._result.fills.append(row)
-        self._current_feedback.append(freeze(row))
+    def _feedback_order(self, intent_id):
+        pending = self._batch.pending if self._batch else {}
+        return protocol.feedback_order(self._phase, pending, intent_id)
 
     def record_fill(self, fill: Fill):
-        intent_id, quantity, price, fee = fill.intent_id, fill.quantity, fill.price, fill.fee
-        order = protocol.feedback_order(self._phase, self._pending, intent_id)
-        self._result.diagnostics.extend(protocol.fill_differences(fill, order))
-        intent = order.intent
-        notional = quantity * price
-        delta = -notional - fee if intent.side == "buy" else notional - fee
-        self._budgets[intent.budget] += delta
-        row: OrderResponse = {"date": self.scenario.bars[self._index].date, "intent_id": intent_id,
-               "symbol": intent.symbol, "side": intent.side, "budget": intent.budget,
-               "requested": D(intent.amount), "quantity": quantity, "price": price,
-               "notional": notional, "fee": fee, "cash_delta": delta,
-               "residual": D(intent.amount) + delta if intent.side == "buy" else D(intent.amount) - quantity,
-               "status": "partial" if order.partial else "filled", "rejection": None,
-               "reason": intent.reason, "rule_id": intent.rule_id}
-        self._result.fills.append(row)
-        self._current_feedback.append(freeze(row))
+        order = self._feedback_order(fill.intent_id)
+        self._batch.record_fill(order, fill)
 
     def native_reject(self, intent_id, reason):
-        order = protocol.feedback_order(self._phase, self._pending, intent_id)
-        self._reject(intent_id, order.intent, "native:" + reason)
-        self._result.diagnostics.append({"layer": "execution", "path": intent_id,
-            "message": "native engine rejected a protocol-affordable order: " + reason})
+        order = self._feedback_order(intent_id)
+        self._batch.native_reject(order, reason)
 
     def close(self, cash, positions, equity):
         protocol.require_phase(self._phase, "open", "record close valuation")
-        if self._pending:
-            raise RuntimeError("engine left orders without final feedback")
-        # Reservation feedback may be recorded before native fills: restore intent order.
-        self._result.fills.sort(key=lambda x: x["intent_id"])
-        self._feedback = tuple(sorted(self._current_feedback, key=lambda x: x["intent_id"]))
+        self._feedback = self._batch.finish()
         self._record_value(self._index, cash, positions, equity)
         self._phase = "ready"
 
     def _record_value(self, index, cash, positions, equity):
-        protocol.validate_account(cash, positions, sum(self._budgets.values(), ZERO), equity)
-        self._result.valuations.append({"date": self.scenario.bars[index].date, "cash": cash,
-            "positions": dict(positions), "budgets": dict(self._budgets), "equity": equity,
-            "external_flow": self._contribution if index else ZERO})
+        protocol.validate_account(cash, positions, self._ledger.total, equity)
+        self._recorder.valuation(
+            self.scenario.bars[index].date, cash, positions, self._ledger.balances,
+            equity, self._contribution if index else ZERO,
+        )
