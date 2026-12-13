@@ -161,6 +161,16 @@ def validate_account(cash, positions, budget_total, equity=None):
         raise RuntimeError("account value exceeds protocol 1.0 numeric range")
 
 
+def validate_opening(previous, contribution, cash, positions):
+    """Only the external cash flow may change the account between bars."""
+    if abs(cash - previous["cash"] - contribution) > TOLERANCE:
+        raise RuntimeError("opening cash differs from previous close plus contribution")
+    # Quantities are already expressed in protocol lots by the adapter.
+    # The monetary reconciliation tolerance could mask several whole lots.
+    if positions != previous["positions"]:
+        raise RuntimeError("opening positions differ from previous close")
+
+
 def feedback_order(phase, pending, intent_id):
     require_phase(phase, "open", "report order feedback")
     if intent_id not in pending:

@@ -99,6 +99,7 @@ class Run:
 
     def open(self, index, cash, positions):
         contribution = self.flow(index)
+        protocol.validate_opening(self._result.valuations[-1], contribution, cash, positions)
         protocol.validate_account(cash, positions, sum(self._budgets.values(), ZERO) + contribution)
         self._phase = "open"
         self._index = index
