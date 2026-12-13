@@ -7,9 +7,14 @@ from decimal import Context as DecimalContext, Decimal, ROUND_HALF_EVEN, ROUND_H
 from collections.abc import Mapping
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Protocol, TypedDict
+from typing import Any, Protocol
 import hashlib
 import json
+
+from .records import (
+    ActionResponse, CashFlowRecord, DecisionRecord, Diagnostic, IntentRecord,
+    OrderResponse, RunManifest, TransferResponse, ValuationRecord,
+)
 
 VERSION = "0.1.1"
 PROTOCOL = "1.0"
@@ -271,51 +276,10 @@ class Fill:
     fee: Decimal
 
 
-class OrderResponse(TypedDict):
-    date: str
-    intent_id: str
-    symbol: str
-    side: str
-    budget: str
-    requested: Decimal | str
-    quantity: Decimal | str
-    price: Decimal | str | None
-    notional: Decimal | str
-    fee: Decimal | str
-    cash_delta: Decimal | str
-    residual: Decimal | str
-    status: str
-    rejection: str | None
-    reason: str
-    rule_id: str
-
-
-class TransferResponse(TypedDict):
-    date: str
-    intent_id: str
-    kind: str
-    source: str
-    target: str
-    amount: Decimal | str
-    status: str
-    rejection: str | None
-    reason: str
-    rule_id: str
-
-
-ActionResponse = OrderResponse | TransferResponse
-
-
 @dataclass(frozen=True)
 class StrategyDecision:
     intents: tuple[ActionRequest, ...] = ()
     state: Mapping = field(default_factory=dict)
-
-
-class DecisionRecord(TypedDict):
-    date: str
-    state: dict
-    intent_ids: list[str]
 
 
 @dataclass(frozen=True)
@@ -333,18 +297,59 @@ class Strategy(Protocol):
     def decide(self, context: StrategyContext) -> StrategyDecision: ...
 
 
+# Only decode financial ledger columns. User state, identifiers, manifest fields
+# and diagnostics may contain strings that happen to look like numbers.
+_DECIMAL_COLUMNS = {
+    "cashflows": ("amount",),
+    "intents": ("amount",),
+    "transfers": ("amount",),
+    "fills": ("requested", "quantity", "price", "notional", "fee", "cash_delta", "residual"),
+    "valuations": ("cash", "equity", "external_flow"),
+}
+
+
+def _decode_amounts(row, columns):
+    for key in columns:
+        value = row.get(key)
+        if isinstance(value, str):
+            try:
+                row[key] = D(value)
+            except (ValueError, ArithmeticError):
+                # Keep corrupt fields intact for verify() to report.
+                pass
+
+
+def _decode_ledger(section, rows):
+    if section not in _DECIMAL_COLUMNS or not isinstance(rows, list):
+        return rows
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        _decode_amounts(row, _DECIMAL_COLUMNS[section])
+        if section == "valuations":
+            for name in ("positions", "budgets"):
+                balances = row.get(name)
+                if isinstance(balances, dict):
+                    _decode_amounts(balances, balances)
+    return rows
+
+
 @dataclass(frozen=True)
 class RunResult:
-    """Protocol 1.0 trajectory and verification diagnostics."""
+    """Fixed sections containing mutable ledger records. Use snapshot() for a read-only copy."""
 
-    manifest: dict
-    cashflows: list = field(default_factory=list)
+    manifest: RunManifest
+    cashflows: list[CashFlowRecord] = field(default_factory=list)
     decisions: list[DecisionRecord] = field(default_factory=list)
-    intents: list = field(default_factory=list)
+    intents: list[IntentRecord] = field(default_factory=list)
     fills: list[OrderResponse] = field(default_factory=list)
     transfers: list[TransferResponse] = field(default_factory=list)
-    valuations: list = field(default_factory=list)
-    diagnostics: list = field(default_factory=list)
+    valuations: list[ValuationRecord] = field(default_factory=list)
+    diagnostics: list[Diagnostic] = field(default_factory=list)
+
+    def snapshot(self) -> Mapping[str, Any]:
+        """Detach and recursively freeze every section, retaining Decimal values."""
+        return freeze({f.name: getattr(self, f.name) for f in fields(self)})
 
     def to_json(self) -> str:
         return canonical(self) + "\n"
@@ -358,7 +363,8 @@ class RunResult:
     @classmethod
     def load(cls, directory) -> RunResult:
         root = Path(directory)
-        return cls(**{
-            f.name: json.loads((root / f"{f.name}.json").read_text(encoding="utf-8"))
-            for f in fields(cls)
-        })
+        sections = {}
+        for f in fields(cls):
+            data = json.loads((root / f"{f.name}.json").read_text(encoding="utf-8"))
+            sections[f.name] = _decode_ledger(f.name, data)
+        return cls(**sections)
