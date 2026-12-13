@@ -1,12 +1,23 @@
 """Independent ledger reconstruction and cross-engine diagnostics."""
 from decimal import InvalidOperation, ROUND_FLOOR, Context as DecimalContext, localcontext
+from .model import RunResult
 from .evaluation import EvaluationSpec, evaluate
 from .model import D, ZERO, LOT, TOLERANCE, RETURN_TOLERANCE, plain
+
+
+def _as_result(value):
+    return value if isinstance(value, RunResult) else RunResult(**value)
 
 
 def verify(result, scenario):
     with localcontext(DecimalContext(prec=40)):
         try:
+            result = _as_result(result)
+            for index, row in enumerate(result.valuations):
+                for field in ("positions", "budgets"):
+                    if not isinstance(row[field], dict):
+                        return [{"layer": "schema", "path": f"valuations[{index}].{field}",
+                                 "message": "expected an object"}]
             return _verify(result, scenario)
         except (KeyError, TypeError, ValueError, ArithmeticError) as error:
             return [{"layer": "schema", "path": "result", "message": f"{type(error).__name__}: {error}"}]
@@ -96,7 +107,13 @@ def _verify(result, scenario):
         if not isinstance(decision["state"], dict):
             findings.append({"layer": "schema", "path": f"decisions[{index}].state",
                              "message": "decision state must be an object"})
-    for section in ("intents", "fills", "transfers"):
+    # Maps are convenient for replay, but erase the order seen by a strategy.
+    ordered = [intent for batch in intents_by_date.values() for intent in batch]
+    for section, kind in (("intents", None), ("fills", "order"), ("transfers", "transfer")):
+        expected_ids = [x["intent_id"] for x in ordered if kind is None or x["kind"] == kind]
+        if [x["intent_id"] for x in r[section]] != expected_ids:
+            findings.append({"layer": "timing", "path": section,
+                             "message": "ledger order differs from decision order"})
         ids = [x["intent_id"] for x in r[section]]
         if len(ids) != len(set(ids)):
             findings.append({"layer": "execution", "path": section, "message": "duplicate intent_id"})
@@ -229,6 +246,11 @@ def _verify(result, scenario):
 
 def compare(left, right):
     """Compare run inputs and ledgers across execution engines."""
+    with localcontext(DecimalContext(prec=40)):
+        return _compare(left, right)
+
+
+def _compare(left, right):
     a, b = plain(left), plain(right)
     _validate_execution_engine(a["manifest"])
     _validate_execution_engine(b["manifest"])
@@ -237,13 +259,17 @@ def compare(left, right):
     def walk(x, y, path, layer):
         if isinstance(x, dict) and isinstance(y, dict):
             for key in sorted(set(x) | set(y)):
-                walk(x.get(key), y.get(key), path + "." + key, layer)
+                if key not in x or key not in y:
+                    differences.append({"layer": layer, "path": path + "." + key,
+                                        "missing": "left" if key not in x else "right"})
+                else:
+                    walk(x[key], y[key], path + "." + key, layer)
         elif isinstance(x, list) and isinstance(y, list):
             if len(x) != len(y):
                 differences.append({"layer": layer, "path": path + ".length", "left": len(x), "right": len(y)})
             for index, (xx, yy) in enumerate(zip(x, y)):
                 walk(xx, yy, f"{path}[{index}]", layer)
-        elif x != y:
+        elif x != y or isinstance(x, bool) != isinstance(y, bool):
             tolerance = ZERO if path.endswith((".fee", ".price")) else TOLERANCE
             numeric_fields = {"amount", "requested", "quantity", "price", "notional", "fee", "cash_delta", "residual",
                               "cash", "equity", "external_flow"}
@@ -263,4 +289,17 @@ def compare(left, right):
                             ("transfers", "accounting"), ("fills", "execution"),
                             ("valuations", "accounting"), ("diagnostics", "verification")):
         walk(a[section], b[section], section, layer)
+    if a["manifest"]["status"] == b["manifest"]["status"] == "completed":
+        # An equity delta below the monetary tolerance can still change returns.
+        spec = EvaluationSpec(("time_weighted_return", "max_drawdown"))
+        try:
+            first = evaluate(_as_result(left), spec).metrics
+            second = evaluate(_as_result(right), spec).metrics
+        except (KeyError, TypeError, ValueError, ArithmeticError) as error:
+            differences.append({"layer": "schema", "path": "evaluation", "message": str(error)})
+        else:
+            for key in spec.metrics:
+                if abs(first[key] - second[key]) > RETURN_TOLERANCE:
+                    differences.append({"layer": "evaluation", "path": "evaluation." + key,
+                                        "left": str(first[key]), "right": str(second[key])})
     return differences
