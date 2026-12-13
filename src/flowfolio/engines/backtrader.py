@@ -13,7 +13,7 @@ class BacktraderExecutionEngine(ExecutionEngine):
         "single_account", "single_currency", "long_only", "fractional_shares",
         "monthly_contributions", "fixed_fee", "proportional_fee", "budget_transfers",
         "cash_budget_orders", "previous_close_next_open", "total_return_adjusted",
-        "insufficient_reject", "insufficient_clip", "initial_positions", "deterministic",
+        "insufficient_reject", "insufficient_clip", "initial_positions", "deterministic", "fee_policy",
     })
 
     @property

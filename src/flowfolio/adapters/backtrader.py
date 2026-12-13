@@ -5,6 +5,7 @@ is never imported or invoked. No trades are replayed from another engine.
 """
 from datetime import datetime
 from decimal import Decimal
+from ..fees import quote_fee
 from ..model import D, Fill, LOT
 
 
@@ -73,12 +74,15 @@ def execute_backtrader(bt, run):
             return True
 
     class ProtocolCommission(bt.CommInfoBase):
-        params = (("stocklike", True), ("commtype", bt.CommInfoBase.COMM_FIXED), ("percabs", True))
+        params = (("stocklike", True), ("commtype", bt.CommInfoBase.COMM_FIXED), ("percabs", True), ("symbol", None))
 
         def _getcommission(self, size, price, pseudoexec):
             # Backtrader calls this for affordability simulation AND execution.
             # Pure quotation here; only its broker debits the actual fee.
-            return NativeDecimal(scenario.fees.calculate(D(abs(size)).quantize(LOT), D(price)))
+            side = "buy" if size > 0 else "sell"
+            return NativeDecimal(quote_fee(
+                scenario.fees, self.p.symbol, side, D(abs(size)).quantize(LOT), D(price),
+            ))
 
         def getvaluesize(self, size, price):
             return NativeDecimal(D(size).quantize(LOT) * D(price))
@@ -161,9 +165,9 @@ def execute_backtrader(bt, run):
 
     cerebro = bt.Cerebro(stdstats=False, cheat_on_open=True)
     broker = CashBroker(cash=NativeDecimal(scenario.initial_account.cash), coo=True)
-    broker.addcommissioninfo(ProtocolCommission())
     cerebro.setbroker(broker)
     for symbol in scenario.bars[0].close:
+        broker.addcommissioninfo(ProtocolCommission(symbol=symbol), name=symbol)
         cerebro.adddata(FixedData(rows=scenario.bars, symbol=symbol), name=symbol)
     cerebro.addstrategy(Bridge)
     cerebro.run(runonce=False, preload=False)

@@ -1,4 +1,5 @@
 """Small Decimal account, intentionally transparent enough to hand-check."""
+from ..fees import quote_fee
 from ..model import Fill, ZERO, VERSION
 from ..protocol import CAPABILITIES
 from . import ExecutionEngine
@@ -23,7 +24,7 @@ class ReferenceExecutionEngine(ExecutionEngine):
                 # Native reference execution: debit/credit actual account here.
                 intent, qty = order.intent, order.quantity
                 price = bar.open[intent.symbol]
-                fee = scenario.fees.calculate(qty, price)
+                fee = quote_fee(scenario.fees, intent.symbol, intent.side, qty, price)
                 if intent.side == "buy":
                     cost = qty * price + fee
                     if cost > cash:

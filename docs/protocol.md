@@ -47,8 +47,9 @@ verifier 可用此字段断言手算指标。场景指纹只由模拟输入决�
 ## 金额、费用与反馈
 
 买入 `amount` 是包含费用的最大现金预算；卖出 `amount` 是股数。
-每个订单独立收取 `fixed + rate × abs(quantity × execution_price)`，
+默认每个订单独立收取 `fixed + rate × abs(quantity × execution_price)`，
 费用按 0.01、ROUND_HALF_UP 舍入一次；零成交不收费。
+可配置逐笔最低费用，SDK 还支持按标的和方向报价，详见[订单费用策略](fees.md)。
 股数向下截断到 1e-8。名义金额和余额不做分币舍入。
 所有计算使用固定40位 Decimal 上下文；调用者的全局 Decimal 设置不改变结果。
 买入用二分查找最大可支付股数，保证名义金额+费用≤预算。

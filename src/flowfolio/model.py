@@ -3,13 +3,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, fields, is_dataclass
 from datetime import date
-from decimal import Context as DecimalContext, Decimal, ROUND_HALF_EVEN, ROUND_HALF_UP, localcontext
-from collections.abc import Mapping
+from decimal import Context as DecimalContext, Decimal, ROUND_HALF_EVEN, localcontext
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Protocol, TypedDict
 import hashlib
 import json
+
+from .fees import FeeModel, FeePolicy, MinimumFeeModel
 
 VERSION = "0.1.1"
 PROTOCOL = "1.0"
@@ -82,15 +84,28 @@ def requirements(value):
     return frozenset(value)
 
 
-@dataclass(frozen=True)
-class FeeModel:
-    fixed: Decimal = ZERO
-    rate: Decimal = ZERO
+FeeFactories = Mapping[str, Callable[[Mapping], FeePolicy]]
 
-    def calculate(self, quantity: Decimal, price: Decimal) -> Decimal:
-        if quantity == 0:
-            return ZERO
-        return (self.fixed + self.rate * abs(quantity * price)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+def _fee_policy(config, factories: FeeFactories | None) -> FeePolicy:
+    if not isinstance(config, Mapping):
+        raise ValueError("fees must be an object")
+    if "policy" in config:
+        name = config["policy"]
+        if not isinstance(name, str) or not name or not factories or name not in factories:
+            raise ValueError(f"unknown fee policy: {name!r}")
+        policy = factories[name](freeze(config))
+        if not callable(getattr(policy, "raw_fee", None)) or getattr(policy, "monotone_buy_cost", None) is not True:
+            raise ValueError("fee policy must implement raw_fee and declare monotone_buy_cost")
+        if (isinstance(policy, type) or not is_dataclass(policy) or not policy.__dataclass_params__.frozen
+                or canonical(policy) != canonical(config)):
+            raise ValueError("fee policy must be a frozen dataclass matching its configuration")
+        return policy
+    keys(config, {"fixed", "rate", "minimum"}, {"fixed", "rate"})
+    fixed, rate = number(config["fixed"]), number(config["rate"], maximum="1")
+    if "minimum" in config:
+        return MinimumFeeModel(fixed, rate, number(config["minimum"]))
+    return FeeModel(fixed, rate)
 
 
 @dataclass(frozen=True)
@@ -156,21 +171,21 @@ class Scenario:
     bars: tuple[Bar, ...]
     cashflows: tuple[CashFlow, ...]
     execution: Mapping[str, Any]
-    fees: FeeModel
+    fees: FeePolicy
     fingerprint: str = field(compare=False)
     expected_metrics: Mapping[str, str] = field(compare=False, repr=False)
 
     @classmethod
-    def load(cls, path) -> Scenario:
-        return cls.from_dict(json.loads(Path(path).read_text(encoding="utf-8")))
+    def load(cls, path, *, fee_policies: FeeFactories | None = None) -> Scenario:
+        return cls.from_dict(json.loads(Path(path).read_text(encoding="utf-8")), fee_policies=fee_policies)
 
     @classmethod
-    def from_dict(cls, data) -> Scenario:
+    def from_dict(cls, data, *, fee_policies: FeeFactories | None = None) -> Scenario:
         with localcontext(DECIMAL_CONTEXT):
-            return cls._from_dict(data)
+            return cls._from_dict(data, fee_policies)
 
     @classmethod
-    def _from_dict(cls, data) -> Scenario:
+    def _from_dict(cls, data, fee_policies) -> Scenario:
         required = {"protocol", "name", "currency", "initial_cash", "initial_positions",
                     "fees", "execution", "bars", "cashflows"}
         keys(data, required | {"requires", "evaluation"}, required)
@@ -180,8 +195,7 @@ class Scenario:
             raise ValueError("scenario name is required")
         requires = requirements(data.get("requires", []))
         cash = number(data["initial_cash"])
-        keys(data["fees"], {"fixed", "rate"}, {"fixed", "rate"})
-        fees = FeeModel(number(data["fees"]["fixed"]), number(data["fees"]["rate"], maximum="1"))
+        fees = _fee_policy(data["fees"], fee_policies)
         execution = data["execution"]
         execution_keys = {"timing", "price_adjustment", "insufficient_cash", "slippage"}
         keys(execution, execution_keys | {"volume_limit"}, execution_keys)
