@@ -18,6 +18,7 @@ from .model import (
 
 
 CAPABILITIES = frozenset({
+    "intra_month_contributions",
     "single_account", "single_currency", "long_only", "fractional_shares",
     "monthly_contributions", "fixed_fee", "proportional_fee", "budget_transfers",
     "cash_budget_orders", "previous_close_next_open", "total_return_adjusted",
@@ -41,6 +42,9 @@ def compatibility(package, scenario: Scenario, engine):
     required |= {ex["timing"], ex["price_adjustment"], "insufficient_" + ex["insufficient_cash"]}
     if scenario.cashflows:
         required.add("monthly_contributions")
+        months = {flow.date[:7] for flow in scenario.cashflows}
+        if len(months) < len(scenario.cashflows):
+            required.add("intra_month_contributions")
     if any(flow.amount < 0 for flow in scenario.cashflows):
         required.add("withdrawals")
     if scenario.fees.fixed:

@@ -206,17 +206,16 @@ class Scenario:
         initial_value = cash + sum((q * bars[0].close[s] for s, q in positions.items()), ZERO)
         if initial_value > D("1000000000"):
             raise ValueError("initial account value exceeds 1e9")
-        months = set()
-        days = {bar.date for bar in bars[1:]}
+        unused_dates = {bar.date for bar in bars[1:]}
         cashflows = []
         for flow in data["cashflows"]:
             keys(flow, {"date", "amount"}, {"date", "amount"})
             day = flow["date"]
             date.fromisoformat(day)
             amount = number(flow["amount"], nonnegative=False)
-            if day not in days or day[:7] in months:
-                raise ValueError("cashflows require an execution date and at most one contribution per month")
-            months.add(day[:7])
+            if day not in unused_dates:
+                raise ValueError("cashflows require a unique execution date per contribution")
+            unused_dates.remove(day)
             cashflows.append(CashFlow(day, amount))
         evaluation = data.get("evaluation", {})
         keys(evaluation, {"expected_metrics"})

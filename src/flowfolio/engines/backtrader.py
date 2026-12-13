@@ -10,6 +10,7 @@ class BacktraderExecutionEngine(ExecutionEngine):
     name = "backtrader"
     version = VERSION
     capabilities = frozenset({
+        "intra_month_contributions",
         "single_account", "single_currency", "long_only", "fractional_shares",
         "monthly_contributions", "fixed_fee", "proportional_fee", "budget_transfers",
         "cash_budget_orders", "previous_close_next_open", "total_return_adjusted",
